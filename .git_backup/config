@@ -1,0 +1,15 @@
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+[remote "upstream"]
+	url = https://github.com/roshnisompura0-ctrl/recon_tool.git
+	fetch = +refs/heads/main:refs/remotes/upstream/main
+[branch "main"]
+	remote = upstream
+	merge = refs/heads/main
+	vscode-merge-base = upstream/main
+[remote "origin"]
+	url = https://github.com/roshnisompura0-ctrl/Bank-Reconciliation-Tool.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
