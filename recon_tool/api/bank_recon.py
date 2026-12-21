@@ -336,6 +336,73 @@ def _detect_actions(transaction):
 	return actions
 
 
+# A bank line whose Payment Entry still has money not set against any invoice: the party's advance.
+ADVANCE_PENDING_SQL = """
+	SELECT 1
+	FROM `tabBank Transaction Payments` btp
+	INNER JOIN `tabPayment Entry` pe ON pe.name = btp.payment_entry
+	WHERE btp.parent = bt.name
+		AND btp.payment_document = 'Payment Entry'
+		AND pe.docstatus = 1
+		AND pe.unallocated_amount > 0
+		AND pe.party_type IN ('Customer', 'Supplier')
+"""
+
+
+def _attach_pending_advances(transactions):
+	"""Set advance_pending (and the party it belongs to) on each bank line reconciled with a
+	Payment Entry that still has an unallocated amount."""
+	for row in transactions:
+		row.advance_pending = 0
+		row.advance_payments = []
+	names = [row.name for row in transactions]
+	if not names:
+		return
+	advances = frappe.db.sql(
+		"""
+		SELECT btp.parent, pe.name, pe.party_type, pe.party, pe.party_name, pe.unallocated_amount
+		FROM `tabBank Transaction Payments` btp
+		INNER JOIN `tabPayment Entry` pe ON pe.name = btp.payment_entry
+		WHERE btp.parent IN %(names)s
+			AND btp.payment_document = 'Payment Entry'
+			AND pe.docstatus = 1
+			AND pe.unallocated_amount > 0
+			AND pe.party_type IN ('Customer', 'Supplier')
+		""",
+		{"names": names},
+		as_dict=True,
+	)
+	by_line = {}
+	for adv in advances:
+		by_line.setdefault(adv.parent, []).append(adv)
+	for row in transactions:
+		for adv in by_line.get(row.name, []):
+			row.advance_pending = flt(row.advance_pending + flt(adv.unallocated_amount), 2)
+			row.advance_payments.append(
+				{
+					"name": adv.name,
+					"party_type": adv.party_type,
+					"party": adv.party,
+					"party_name": adv.party_name,
+					"unallocated_amount": flt(adv.unallocated_amount),
+				}
+			)
+
+
+@frappe.whitelist()
+def get_transaction_state(bank_transaction):
+	"""Fresh reconciliation state of one bank line, including any advance still pending on it."""
+	transaction = _get_transaction_doc(bank_transaction)
+	row = frappe._dict(
+		name=transaction.name,
+		allocated_amount=flt(transaction.allocated_amount),
+		unallocated_amount=flt(transaction.unallocated_amount),
+		is_matched=flt(transaction.unallocated_amount) <= 0,
+	)
+	_attach_pending_advances([row])
+	return row
+
+
 @frappe.whitelist()
 def get_bank_transactions(
 	bank_account,
@@ -365,6 +432,8 @@ def get_bank_transactions(
 	]
 	if status in ("unmatched", "matched"):
 		where.append("bt.unallocated_amount > 0" if status == "unmatched" else "bt.unallocated_amount <= 0")
+	elif status == "advance":
+		where.append(f"EXISTS ({ADVANCE_PENDING_SQL})")
 	if search:
 		values["search"] = f"%{search}%"
 		where.append(
@@ -413,6 +482,7 @@ def get_bank_transactions(
 		row.direction = _transaction_direction(row)
 		row.is_matched = flt(row.unallocated_amount) <= 0
 		row.detected_actions = _detect_actions(row)
+	_attach_pending_advances(transactions)
 
 	summary = frappe.db.sql(
 		"""
@@ -430,9 +500,33 @@ def get_bank_transactions(
 		as_dict=True,
 	)[0]
 
+	advance_summary = frappe.db.sql(
+		f"""
+		SELECT COUNT(*) AS line_count, COALESCE(SUM(adv.amount), 0) AS amount
+		FROM (
+			SELECT bt.name, SUM(pe.unallocated_amount) AS amount
+			FROM `tabBank Transaction` bt
+			INNER JOIN `tabBank Transaction Payments` btp
+				ON btp.parent = bt.name AND btp.payment_document = 'Payment Entry'
+			INNER JOIN `tabPayment Entry` pe ON pe.name = btp.payment_entry
+			WHERE bt.docstatus = 1
+				AND bt.bank_account = %(bank_account)s
+				AND bt.date BETWEEN %(from_date)s AND %(to_date)s
+				AND pe.docstatus = 1
+				AND pe.unallocated_amount > 0
+				AND pe.party_type IN ('Customer', 'Supplier')
+			GROUP BY bt.name
+		) adv
+		""",
+		values,
+		as_dict=True,
+	)[0]
+
 	return {
 		"transactions": transactions,
 		"total": total,
+		"advance_pending_lines": cint(advance_summary.line_count),
+		"advance_pending_total": flt(advance_summary.amount),
 		"bank_balance": flt(summary.bank_balance),
 		"allocated_total": flt(summary.allocated_total),
 		"unallocated_total": flt(summary.unallocated_total),
@@ -980,10 +1074,23 @@ def get_invoice_matches(bank_transaction, party_type=None, party=None):
 			row.due_date = str(row.due_date or "")
 
 	settings = INVOICE_SETTINGS[party_type]
+	advances = []
+	existing = None
+	if party and settings["direction"] == direction:
+		advances = _party_advance_payments(ctx, party_type, party, direction)
+		existing = _unlinked_payment_for_transaction(transaction, advances)
+		if existing:
+			# Invoices are paid from the entry already booked, so only its unallocated part can be used.
+			for row in invoices:
+				row.fifo_allocation = 0
+			remaining = _allocate_fifo(invoices, flt(existing.unallocated_amount))
+			remaining = flt(amount - flt(existing.unallocated_amount) + remaining, 2)
 	return {
 		"bank_transaction": transaction.name,
 		"direction": direction,
 		"amount": amount,
+		"existing_payment": existing,
+		"party_advances": [row for row in advances if not existing or row.name != existing.name],
 		"party_type": party_type,
 		"party": party,
 		"party_name": (frappe.db.get_value(party_type, party, settings["label_field"]) or party) if party else None,
@@ -1031,32 +1138,8 @@ def _invoice_reference_rows(doctype, name, allocated):
 	return result
 
 
-@frappe.whitelist()
-def reconcile_with_invoices(bank_transaction, party_type, party, allocations, mode_of_payment=None):
-	"""Create one Payment Entry against the selected invoices (which sets them to
-	Paid / Partly Paid) and reconcile the bank transaction with it."""
-	_check_perm("Bank Transaction", "write")
-	_check_perm("Payment Entry", "create")
-	if party_type not in INVOICE_SETTINGS:
-		frappe.throw(_("Party Type must be Customer or Supplier"))
-	settings = INVOICE_SETTINGS[party_type]
-	_check_perm(settings["doctype"], "read")
-	if not party or not frappe.db.exists(party_type, party):
-		frappe.throw(_("Select a valid {0}").format(_(party_type)))
-
-	transaction = _get_transaction_doc(bank_transaction)
-	ctx = _bank_account_context(transaction.bank_account)
-	direction = _transaction_direction(transaction)
-	if direction != settings["direction"]:
-		frappe.throw(
-			_("This bank line is money {0}; {1} cannot be settled from it").format(
-				_("in") if direction == "Receive" else _("out"), _(settings["doctype"])
-			)
-		)
-	bank_amount = flt(transaction.unallocated_amount, 2)
-	if bank_amount <= 0:
-		frappe.throw(_("Bank Transaction {0} is already fully reconciled").format(transaction.name))
-
+def _parse_allocations(allocations):
+	"""[(invoice name, allocated amount)] from the client, skipping blank rows."""
 	rows = []
 	seen = set()
 	for row in _as_json(allocations, []) or []:
@@ -1068,18 +1151,11 @@ def reconcile_with_invoices(bank_transaction, party_type, party, allocations, mo
 			frappe.throw(_("Invoice {0} is selected twice").format(name))
 		seen.add(name)
 		rows.append((name, allocated))
-	if not rows:
-		frappe.throw(_("Allocate an amount to at least one invoice"))
+	return rows
 
-	total_allocated = flt(sum(a for _n, a in rows), 2)
-	if total_allocated > bank_amount:
-		frappe.throw(
-			_("Allocated total {0} is more than the unreconciled bank amount {1}").format(
-				frappe.format(total_allocated, {"fieldtype": "Currency"}),
-				frappe.format(bank_amount, {"fieldtype": "Currency"}),
-			)
-		)
 
+def _validate_invoice_rows(settings, ctx, party, rows):
+	"""Check each invoice can be settled from this bank account; return their common party account."""
 	bank_currency = frappe.get_cached_value("Account", ctx.account, "account_currency")
 	party_account = None
 	for name, allocated in rows:
@@ -1122,6 +1198,199 @@ def reconcile_with_invoices(bank_transaction, party_type, party, allocations, mo
 				)
 			)
 		party_account = account
+	return party_account
+
+
+def _party_advance_payments(ctx, party_type, party, direction):
+	"""Submitted Payment Entries of the party through this bank account that still carry an
+	unallocated (advance) amount, oldest first, with the bank line each is reconciled with."""
+	if not party or not frappe.has_permission("Payment Entry", "read"):
+		return []
+	rows = frappe.db.sql(
+		"""
+		SELECT
+			pe.name,
+			pe.posting_date,
+			pe.payment_type,
+			IF(pe.payment_type = 'Pay', pe.paid_amount, pe.received_amount) AS bank_amount,
+			pe.unallocated_amount,
+			pe.reference_no,
+			pe.clearance_date,
+			IF(pe.payment_type = 'Pay', pe.paid_to, pe.paid_from) AS party_account,
+			(
+				SELECT btp.parent
+				FROM `tabBank Transaction Payments` btp
+				INNER JOIN `tabBank Transaction` bt ON bt.name = btp.parent AND bt.docstatus = 1
+				WHERE btp.payment_document = 'Payment Entry' AND btp.payment_entry = pe.name
+				LIMIT 1
+			) AS bank_transaction
+		FROM `tabPayment Entry` pe
+		WHERE pe.docstatus = 1
+			AND pe.company = %(company)s
+			AND pe.party_type = %(party_type)s
+			AND pe.party = %(party)s
+			AND pe.payment_type = %(direction)s
+			AND IF(pe.payment_type = 'Pay', pe.paid_from, pe.paid_to) = %(gl_account)s
+			AND pe.unallocated_amount > 0
+		ORDER BY pe.posting_date ASC, pe.creation ASC
+		""",
+		{
+			"company": ctx.company,
+			"party_type": party_type,
+			"party": party,
+			"direction": direction,
+			"gl_account": ctx.account,
+		},
+		as_dict=True,
+	)
+	for row in rows:
+		row.posting_date = str(row.posting_date or "")
+		row.clearance_date = str(row.clearance_date or "") or None
+	return rows
+
+
+def _unlinked_payment_for_transaction(transaction, advances):
+	"""The party's Payment Entry that was booked for this bank line but never reconciled with it:
+	same bank amount, not cleared, not on any bank line. Closest posting date wins."""
+	bank_amount = flt(_transaction_amount(transaction), 2)
+	candidates = [
+		row
+		for row in advances
+		if not row.bank_transaction and not row.clearance_date and flt(row.bank_amount, 2) == bank_amount
+	]
+	if not candidates:
+		return None
+	candidates.sort(key=lambda row: _date_gap(row.posting_date, transaction.date))
+	return candidates[0]
+
+
+def _allocate_payment_entry_to_invoices(payment_entry, party_type, party, party_account, invoice_doctype, rows):
+	"""Settle invoices from an existing Payment Entry's unallocated amount, the same way
+	ERPNext's Payment Reconciliation tool does (the entry gets reference rows, invoices get Paid / Partly Paid)."""
+	from erpnext.accounts.utils import reconcile_against_document
+
+	if not rows:
+		return payment_entry
+	pe = frappe.get_doc("Payment Entry", payment_entry)
+	company_currency = frappe.get_cached_value("Company", pe.company, "default_currency")
+	pe_party_account = pe.paid_to if pe.payment_type == "Pay" else pe.paid_from
+	if pe_party_account != party_account and not cint(pe.get("book_advance_payments_in_separate_party_account")):
+		frappe.throw(
+			_("{0} is booked to {1} but the invoices use {2}; use ERPNext Payment Reconciliation for this one").format(
+				pe.name, pe_party_account, party_account
+			)
+		)
+	if frappe.get_cached_value("Account", party_account, "account_currency") not in (None, company_currency):
+		frappe.throw(
+			_("{0} is in a foreign currency; use ERPNext Payment Reconciliation so exchange gain/loss is booked").format(
+				pe.name
+			)
+		)
+
+	total = flt(sum(allocated for _name, allocated in rows), 2)
+	if total > flt(pe.unallocated_amount, 2):
+		frappe.throw(
+			_("{0} has only {1} unallocated; {2} was allocated").format(
+				pe.name,
+				frappe.format(pe.unallocated_amount, {"fieldtype": "Currency"}),
+				frappe.format(total, {"fieldtype": "Currency"}),
+			)
+		)
+
+	dr_or_cr = "credit_in_account_currency" if party_type == "Customer" else "debit_in_account_currency"
+	entries = []
+	for name, allocated in rows:
+		invoice = frappe.db.get_value(
+			invoice_doctype, name, ["grand_total", "rounded_total", "outstanding_amount"], as_dict=True
+		)
+		entries.append(
+			frappe._dict(
+				voucher_type="Payment Entry",
+				voucher_no=pe.name,
+				voucher_detail_no=None,
+				against_voucher_type=invoice_doctype,
+				against_voucher=name,
+				account=party_account,
+				exchange_rate=1,
+				party_type=party_type,
+				party=party,
+				is_advance=None,
+				dr_or_cr=dr_or_cr,
+				unreconciled_amount=flt(pe.unallocated_amount),
+				unadjusted_amount=flt(pe.unallocated_amount),
+				allocated_amount=allocated,
+				difference_amount=0,
+				difference_account=None,
+				cost_center=pe.cost_center,
+				grand_total=invoice.rounded_total or invoice.grand_total,
+				outstanding_amount=invoice.outstanding_amount,
+			)
+		)
+	if entries:
+		reconcile_against_document(entries)
+	return pe.name
+
+
+@frappe.whitelist()
+def reconcile_with_invoices(bank_transaction, party_type, party, allocations, mode_of_payment=None, payment_entry=None):
+	"""Settle the selected invoices (which sets them to Paid / Partly Paid) and reconcile the
+	bank transaction. When the party already has an unreconciled Payment Entry for this bank
+	amount, that entry is allocated and reconciled instead of booking a duplicate payment;
+	otherwise one new Payment Entry is created. What is left over stays as the party's advance."""
+	_check_perm("Bank Transaction", "write")
+	if party_type not in INVOICE_SETTINGS:
+		frappe.throw(_("Party Type must be Customer or Supplier"))
+	settings = INVOICE_SETTINGS[party_type]
+	_check_perm(settings["doctype"], "read")
+	if not party or not frappe.db.exists(party_type, party):
+		frappe.throw(_("Select a valid {0}").format(_(party_type)))
+
+	transaction = _get_transaction_doc(bank_transaction)
+	ctx = _bank_account_context(transaction.bank_account)
+	direction = _transaction_direction(transaction)
+	if direction != settings["direction"]:
+		frappe.throw(
+			_("This bank line is money {0}; {1} cannot be settled from it").format(
+				_("in") if direction == "Receive" else _("out"), _(settings["doctype"])
+			)
+		)
+	bank_amount = flt(transaction.unallocated_amount, 2)
+	if bank_amount <= 0:
+		frappe.throw(_("Bank Transaction {0} is already fully reconciled").format(transaction.name))
+
+	rows = _parse_allocations(allocations)
+
+	advances = _party_advance_payments(ctx, party_type, party, direction)
+	existing = _unlinked_payment_for_transaction(transaction, advances)
+	if payment_entry:
+		existing = next((row for row in advances if row.name == payment_entry), None)
+		if not existing or existing.bank_transaction or existing.clearance_date:
+			frappe.throw(
+				_("{0} is not an unreconciled payment of {1} through this bank account").format(payment_entry, party)
+			)
+	if existing:
+		_check_perm("Payment Entry", "write")
+	else:
+		_check_perm("Payment Entry", "create")
+		if not rows:
+			frappe.throw(_("Allocate an amount to at least one invoice"))
+
+	total_allocated = flt(sum(a for _n, a in rows), 2)
+	if total_allocated > bank_amount:
+		frappe.throw(
+			_("Allocated total {0} is more than the unreconciled bank amount {1}").format(
+				frappe.format(total_allocated, {"fieldtype": "Currency"}),
+				frappe.format(bank_amount, {"fieldtype": "Currency"}),
+			)
+		)
+
+	party_account = _validate_invoice_rows(settings, ctx, party, rows)
+
+	if existing:
+		pe_name = _allocate_payment_entry_to_invoices(
+			existing.name, party_type, party, party_account, settings["doctype"], rows
+		)
+		return _finish_invoice_reconciliation(transaction, settings, rows, pe_name, total_allocated, bank_amount, True)
 
 	pe = frappe.new_doc("Payment Entry")
 	pe.company = ctx.company
@@ -1146,8 +1415,103 @@ def reconcile_with_invoices(bank_transaction, party_type, party, allocations, mo
 			pe.append("references", reference)
 	pe.insert()
 	pe.submit()
+	return _finish_invoice_reconciliation(transaction, settings, rows, pe.name, total_allocated, bank_amount, False)
 
-	reconciliation = reconcile_transaction(transaction.name, [{"doctype": "Payment Entry", "name": pe.name}])
+
+def _finish_invoice_reconciliation(transaction, settings, rows, payment_entry, total_allocated, bank_amount, used_existing):
+	reconciliation = reconcile_transaction(transaction.name, [{"doctype": "Payment Entry", "name": payment_entry}])
+	updated = frappe.get_all(
+		settings["doctype"],
+		filters={"name": ("in", [name for name, _a in rows])},
+		fields=["name", "status", "outstanding_amount", "grand_total"],
+	) if rows else []
+	return {
+		"status": "ok",
+		"payment_entry": payment_entry,
+		"used_existing_payment": used_existing,
+		"allocated_to_invoices": total_allocated,
+		"unallocated_advance": flt(frappe.db.get_value("Payment Entry", payment_entry, "unallocated_amount"), 2),
+		"invoices": updated,
+		"reconciliation": reconciliation,
+	}
+
+
+def _pending_advance_payment(transaction, payment_entry=None):
+	"""The Payment Entry reconciled with this bank line that still has an unallocated amount."""
+	linked = [row.payment_entry for row in transaction.get("payment_entries") if row.payment_document == "Payment Entry"]
+	if payment_entry:
+		if payment_entry not in linked:
+			frappe.throw(_("{0} is not reconciled with bank line {1}").format(payment_entry, transaction.name))
+		linked = [payment_entry]
+	for name in linked:
+		pe = frappe.db.get_value(
+			"Payment Entry",
+			name,
+			["name", "docstatus", "payment_type", "party_type", "party", "party_name", "unallocated_amount", "posting_date"],
+			as_dict=True,
+		)
+		if pe and pe.docstatus == 1 and pe.party_type in INVOICE_SETTINGS and flt(pe.unallocated_amount) > 0:
+			return pe
+	if payment_entry:
+		frappe.throw(_("{0} has no unallocated amount left").format(payment_entry))
+	return None
+
+
+@frappe.whitelist()
+def get_advance_matches(bank_transaction):
+	"""For a reconciled bank line whose Payment Entry still holds an advance: the party's open
+	invoices oldest-first, with that advance spread over them FIFO."""
+	transaction = _get_transaction_doc(bank_transaction)
+	ctx = _bank_account_context(transaction.bank_account)
+	pe = _pending_advance_payment(transaction)
+	if not pe:
+		return {"bank_transaction": transaction.name, "payment_entry": None}
+	_check_perm(pe.party_type, "read")
+	settings = INVOICE_SETTINGS[pe.party_type]
+	amount = flt(pe.unallocated_amount, 2)
+	bank_currency = frappe.get_cached_value("Account", ctx.account, "account_currency")
+	all_invoices = _open_invoices_fifo(pe.party_type, pe.party, ctx.company)
+	invoices = [row for row in all_invoices if not bank_currency or row.currency == bank_currency]
+	remaining = _allocate_fifo(invoices, amount)
+	for row in invoices:
+		row.posting_date = str(row.posting_date or "")
+		row.due_date = str(row.due_date or "")
+	return {
+		"mode": "advance",
+		"bank_transaction": transaction.name,
+		"payment_entry": pe.name,
+		"direction": pe.payment_type,
+		"amount": amount,
+		"party_type": pe.party_type,
+		"party": pe.party,
+		"party_name": pe.party_name or pe.party,
+		"invoice_doctype": settings["doctype"],
+		"invoices": invoices,
+		"fifo_allocated": flt(amount - remaining, 2),
+		"fifo_remaining": flt(remaining, 2),
+		"excluded_currency_count": len(all_invoices) - len(invoices),
+		"detected_parties": [],
+		"is_reverse_direction": False,
+	}
+
+
+@frappe.whitelist()
+def allocate_advance(bank_transaction, allocations, payment_entry=None):
+	"""Settle invoices from the advance still unallocated on the Payment Entry this bank line is
+	reconciled with. The bank line itself is unchanged; only the invoices' status moves."""
+	_check_perm("Payment Entry", "write")
+	transaction = _get_transaction_doc(bank_transaction)
+	ctx = _bank_account_context(transaction.bank_account)
+	pe = _pending_advance_payment(transaction, payment_entry)
+	if not pe:
+		frappe.throw(_("Bank line {0} has no advance left to allocate").format(transaction.name))
+	settings = INVOICE_SETTINGS[pe.party_type]
+	_check_perm(settings["doctype"], "read")
+	rows = _parse_allocations(allocations)
+	if not rows:
+		frappe.throw(_("Allocate an amount to at least one invoice"))
+	party_account = _validate_invoice_rows(settings, ctx, pe.party, rows)
+	_allocate_payment_entry_to_invoices(pe.name, pe.party_type, pe.party, party_account, settings["doctype"], rows)
 	updated = frappe.get_all(
 		settings["doctype"],
 		filters={"name": ("in", [name for name, _a in rows])},
@@ -1156,10 +1520,149 @@ def reconcile_with_invoices(bank_transaction, party_type, party, allocations, mo
 	return {
 		"status": "ok",
 		"payment_entry": pe.name,
-		"allocated_to_invoices": total_allocated,
-		"unallocated_advance": flt(bank_amount - total_allocated, 2),
+		"allocated_to_invoices": flt(sum(a for _n, a in rows), 2),
+		"unallocated_advance": flt(frappe.db.get_value("Payment Entry", pe.name, "unallocated_amount"), 2),
 		"invoices": updated,
-		"reconciliation": reconciliation,
+	}
+
+
+INVOICE_PARTY_FIELDS = {"Sales Invoice": ("customer", "customer_name"), "Purchase Invoice": ("supplier", "supplier_name")}
+
+
+def _invoice_snapshot(doctype, name):
+	fields = INVOICE_PARTY_FIELDS[doctype]
+	row = frappe.db.get_value(
+		doctype,
+		name,
+		["name", "posting_date", "due_date", "grand_total", "rounded_total", "outstanding_amount", "status", fields[0], fields[1]],
+		as_dict=True,
+	)
+	if not row:
+		return None
+	row.party = row.pop(fields[0])
+	row.party_name = row.pop(fields[1])
+	return row
+
+
+def _reconciled_entry_details(doctype, name, allocated_amount):
+	entry = frappe._dict(doctype=doctype, name=name, allocated_amount=flt(allocated_amount), permitted=True)
+	if not frappe.db.exists(doctype, name):
+		entry.missing = True
+		return entry
+	if not frappe.has_permission(doctype, "read", doc=name):
+		entry.permitted = False
+		return entry
+
+	if doctype == "Payment Entry":
+		pe = frappe.get_doc(doctype, name)
+		entry.update(
+			posting_date=pe.posting_date,
+			docstatus=pe.docstatus,
+			status=pe.status,
+			payment_type=pe.payment_type,
+			party_type=pe.party_type,
+			party=pe.party,
+			party_name=pe.party_name,
+			mode_of_payment=pe.mode_of_payment,
+			reference_no=pe.reference_no,
+			reference_date=pe.reference_date,
+			paid_from=pe.paid_from,
+			paid_to=pe.paid_to,
+			amount=pe.paid_amount if pe.payment_type != "Receive" else pe.received_amount,
+			unallocated_amount=pe.unallocated_amount,
+			clearance_date=pe.clearance_date,
+			remarks=pe.remarks,
+			references=[],
+		)
+		for ref in pe.references:
+			row = frappe._dict(
+				reference_doctype=ref.reference_doctype,
+				reference_name=ref.reference_name,
+				allocated_amount=ref.allocated_amount,
+				payment_term=ref.payment_term,
+			)
+			if ref.reference_doctype in INVOICE_PARTY_FIELDS and frappe.has_permission(ref.reference_doctype, "read"):
+				invoice = _invoice_snapshot(ref.reference_doctype, ref.reference_name)
+				if invoice:
+					row.update(
+						posting_date=invoice.posting_date,
+						grand_total=invoice.rounded_total or invoice.grand_total,
+						outstanding_amount=invoice.outstanding_amount,
+						status=invoice.status,
+					)
+			entry.references.append(row)
+
+	elif doctype == "Journal Entry":
+		je = frappe.get_doc(doctype, name)
+		entry.update(
+			posting_date=je.posting_date,
+			docstatus=je.docstatus,
+			voucher_type=je.voucher_type,
+			reference_no=je.cheque_no,
+			reference_date=je.cheque_date,
+			amount=je.total_debit,
+			clearance_date=je.clearance_date,
+			remarks=je.user_remark or je.remark,
+			accounts=[
+				frappe._dict(
+					account=row.account,
+					party_type=row.party_type,
+					party=row.party,
+					debit=row.debit_in_account_currency,
+					credit=row.credit_in_account_currency,
+					reference_type=row.reference_type,
+					reference_name=row.reference_name,
+				)
+				for row in je.accounts
+			],
+		)
+
+	elif doctype in INVOICE_PARTY_FIELDS:
+		invoice = _invoice_snapshot(doctype, name)
+		entry.update(invoice or {})
+		entry.amount = invoice.rounded_total or invoice.grand_total if invoice else 0
+
+	elif doctype == "Bank Transaction":
+		bt = frappe.db.get_value(
+			doctype, name, ["date", "description", "deposit", "withdrawal", "bank_account", "reference_number", "status"], as_dict=True
+		)
+		entry.update(
+			posting_date=bt.date,
+			remarks=bt.description,
+			amount=flt(bt.deposit) or flt(bt.withdrawal),
+			reference_no=bt.reference_number,
+			status=bt.status,
+			party_name=bt.bank_account,
+		)
+
+	else:
+		meta = frappe.get_meta(doctype)
+		fields = [f for f in ("posting_date", "status", "grand_total", "total_sanctioned_amount", "employee_name", "remark") if meta.has_field(f)]
+		values = frappe.db.get_value(doctype, name, fields, as_dict=True) or {}
+		entry.update(
+			posting_date=values.get("posting_date"),
+			status=values.get("status"),
+			amount=values.get("grand_total") or values.get("total_sanctioned_amount"),
+			party_name=values.get("employee_name"),
+			remarks=values.get("remark"),
+		)
+	return entry
+
+
+@frappe.whitelist()
+def get_reconciled_entries(bank_transaction):
+	"""Vouchers a bank transaction is reconciled with, with what they settled."""
+	transaction = _get_transaction_doc(bank_transaction)
+	return {
+		"bank_transaction": transaction.name,
+		"status": transaction.status,
+		"amount": _transaction_amount(transaction),
+		"allocated_amount": flt(transaction.allocated_amount),
+		"unallocated_amount": flt(transaction.unallocated_amount),
+		"entries": [
+			_reconciled_entry_details(row.payment_document, row.payment_entry, row.allocated_amount)
+			for row in transaction.payment_entries
+		],
 	}
 
 
@@ -1239,6 +1742,7 @@ def _payment_entry_candidates(ctx, transaction, search=""):
 		"high": high,
 		"from_date": add_days(transaction.get("date"), -15),
 		"to_date": add_days(transaction.get("date"), 15),
+		"exact": _transaction_amount(transaction),
 	}
 	search_sql, search_params = _conditions_for_search("pe", ["pe.name", "pe.party", "pe.reference_no", "pe.remarks"], search)
 	values.update(search_params)
@@ -1261,7 +1765,11 @@ def _payment_entry_candidates(ctx, transaction, search=""):
 			AND gle.is_cancelled = 0
 		WHERE pe.docstatus = 1
 			AND pe.company = %(company)s
-			AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s
+			AND (
+				pe.posting_date BETWEEN %(from_date)s AND %(to_date)s
+				-- an uncleared payment of exactly this amount is offered whatever its date
+				OR (pe.clearance_date IS NULL AND IF(pe.payment_type = 'Receive', pe.received_amount, pe.paid_amount) = %(exact)s)
+			)
 			AND IFNULL(pe.unallocated_amount, 0) > 0
 			AND ABS(pe.unallocated_amount) BETWEEN %(low)s AND %(high)s
 			AND (pe.bank_account = %(bank_account)s OR gle.name IS NOT NULL)
@@ -1533,7 +2041,16 @@ def create_voucher(
 	bank_direction = _transaction_direction(transaction.as_dict()) if transaction else "Pay"
 	direction = entry_type if entry_type in ("Receive", "Pay") else bank_direction
 
-	if voucher_type == "Payment Entry":
+	existing = None
+	if voucher_type == "Payment Entry" and transaction and party_type in INVOICE_SETTINGS and party and direction == bank_direction:
+		# A payment already booked for this bank line (e.g. an advance entered by hand) is reused, not duplicated.
+		existing = _unlinked_payment_for_transaction(transaction, _party_advance_payments(ctx, party_type, party, direction))
+		if existing and flt(existing.bank_amount, 2) != flt(amount, 2):
+			existing = None
+
+	if existing:
+		name = existing.name
+	elif voucher_type == "Payment Entry":
 		name = _create_payment_entry(
 			ctx,
 			amount,
@@ -1578,7 +2095,7 @@ def create_voucher(
 		frappe.throw(_("Create Expense Claim requires expense line details. Use Journal Entry for expense creation from this panel."))
 
 	reconcile_doctype = "Journal Entry" if voucher_type == "Loan" else voucher_type
-	result = {"status": "ok", "doctype": reconcile_doctype, "name": name}
+	result = {"status": "ok", "doctype": reconcile_doctype, "name": name, "used_existing_payment": bool(existing)}
 	if bank_transaction and name:
 		result["reconciliation"] = reconcile_transaction(bank_transaction, [{"doctype": reconcile_doctype, "name": name}])
 	return result

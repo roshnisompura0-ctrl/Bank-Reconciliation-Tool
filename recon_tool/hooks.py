@@ -84,6 +84,8 @@ app_version      = "0.0.1"
 # before_install = "recon_tool.install.before_install"
 # after_install = "recon_tool.install.after_install"
 
+after_migrate = ["recon_tool.setup.ensure_auto_allocate_advances"]
+
 # Uninstallation
 # ------------
 

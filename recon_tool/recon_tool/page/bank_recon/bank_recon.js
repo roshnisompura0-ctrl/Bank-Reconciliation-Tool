@@ -31,7 +31,7 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 			selected_suggestions: new Set(),
 			journal_rows: [],
 			journal_row_index: 0,
-			active_panel: "suggestions",
+			active_panel: "invoice",
 			invoice_match: null,
 			invoice_request: 0,
 			voucher_type: "Payment Entry",
@@ -99,6 +99,7 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 							<select id="rt-status" class="input-sm">
 								<option value="unmatched">${__("Unmatched")}</option>
 								<option value="matched">${__("Matched")}</option>
+								<option value="advance">${__("Advance pending")}</option>
 								<option value="all">${__("All")}</option>
 							</select>
 						</div>
@@ -158,6 +159,11 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 							<span>${__("Open Lines")}</span>
 							<strong id="rt-open-count">0</strong>
 						</div>
+						<div class="rt-advance-card" id="rt-advance-card" title="${__("Reconciled bank lines whose payment still holds an advance not set against any invoice")}">
+							<span>${__("Advance Pending")}</span>
+							<strong id="rt-advance-total">0.00</strong>
+							<small id="rt-advance-lines"></small>
+						</div>
 					</div>
 
 					<div class="rt-table-card">
@@ -178,26 +184,19 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 
 				<aside class="rt-right">
 					<div class="rt-context" id="rt-context"></div>
-					<div class="rt-tabs">
-						<button class="rt-tab active" data-panel="suggestions">${__("Suggested Matches")}</button>
-						<button class="rt-tab" data-panel="voucher">${__("Create Voucher")}</button>
-						<button class="rt-tab" data-panel="invoice">${__("Match Invoice")}</button>
-					</div>
-					<div class="rt-panel" data-panel-body="suggestions">
+					<div class="rt-panel rt-reconciled-panel hidden" id="rt-reconciled-panel">
 						<div class="rt-panel-head">
 							<div>
-								<div class="rt-title">${__("Suggested Matches")}</div>
-								<div class="rt-subtitle">${__("Ranked by amount, date, references and narration")}</div>
+								<div class="rt-title">${__("Reconciled With")}</div>
+								<div class="rt-subtitle" id="rt-reconciled-subtitle"></div>
 							</div>
-							<input id="rt-suggestion-search" type="search" class="input-sm" placeholder="${__("Search ERP entries")}">
 						</div>
-						<div id="rt-suggestions" class="rt-suggestions"></div>
-						<div class="rt-panel-footer">
-							<div>${__("Remaining")}: <strong id="rt-diff">0.00</strong></div>
-							<button class="btn btn-primary btn-sm" id="rt-reconcile">${__("Reconcile Selected")}</button>
-						</div>
+						<div id="rt-reconciled" class="rt-suggestions rt-reconciled-body"></div>
 					</div>
-
+					<div class="rt-tabs">
+						<button class="rt-tab active" data-panel="invoice">${__("Match Invoice")}</button>
+						<button class="rt-tab" data-panel="voucher">${__("Create Voucher")}</button>
+					</div>
 					<div class="rt-panel hidden" data-panel-body="voucher">
 						<div class="rt-panel-head">
 							<div>
@@ -353,7 +352,7 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 						</div>
 					</div>
 
-					<div class="rt-panel hidden" data-panel-body="invoice">
+					<div class="rt-panel" data-panel-body="invoice">
 						<div class="rt-panel-head">
 							<div>
 								<div class="rt-title">${__("Match Invoices (FIFO)")}</div>
@@ -406,14 +405,11 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 		this.$statement_closing = this.wrapper.find("#rt-statement-closing");
 		this.$transactions = this.wrapper.find("#rt-transactions");
 		this.$context = this.wrapper.find("#rt-context");
-		this.$suggestions = this.wrapper.find("#rt-suggestions");
-		this.$suggestion_search = this.wrapper.find("#rt-suggestion-search");
 		this.$invoice_search = this.wrapper.find("#rt-invoice-search");
 		this.$invoices = this.wrapper.find("#rt-invoices");
 		this.$inv_party_type = this.wrapper.find("#rt-inv-party-type");
 		this.$inv_party = this.wrapper.find("#rt-inv-party");
 		this.$inv_detected = this.wrapper.find("#rt-inv-detected");
-		this.$diff = this.wrapper.find("#rt-diff");
 		this.$party_type = this.wrapper.find("#rt-party-type");
 		this.$party = this.wrapper.find("#rt-party");
 		this.$account = this.wrapper.find("#rt-counterparty-account");
@@ -450,9 +446,6 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 		this.wrapper.on("change", ".rt-row-check", (event) => this.on_row_check(event));
 		this.wrapper.on("click", ".rt-tab", (event) => this.switch_panel($(event.currentTarget).data("panel")));
 		this.wrapper.on("click", ".rt-action-suggestion", (event) => this.apply_action_suggestion($(event.currentTarget).data("action")));
-		this.wrapper.on("input", "#rt-suggestion-search", this.debounce(() => this.fetch_suggestions(), 300));
-		this.wrapper.on("change", ".rt-suggestion-check", (event) => this.on_suggestion_check(event));
-		this.wrapper.on("click", "#rt-reconcile", () => this.reconcile_selected());
 		this.wrapper.on("click", ".rt-voucher-type", (event) => this.set_voucher_type($(event.currentTarget).data("voucher")));
 		this.wrapper.on("change", "#v-entry-type", () => this.on_entry_type_change());
 		this.wrapper.on("change", "#rt-party-type", () => this.on_party_type_change());
@@ -469,6 +462,10 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 			party: $(event.currentTarget).data("party")
 		}));
 		this.wrapper.on("click", ".rt-open-invoice-tab", () => this.switch_panel("invoice"));
+		this.wrapper.on("click", "#rt-advance-card.has-advance", () => {
+			if (this.$status.val() === "advance") return;
+			this.$status.val("advance").trigger("change");
+		});
 		this.wrapper.on("change", ".rt-inv-check", (event) => this.on_invoice_check(event));
 		this.wrapper.on("input", ".rt-inv-alloc", (event) => this.on_invoice_allocation_input(event));
 		this.wrapper.on("click", "#rt-inv-fifo", () => this.apply_invoice_fifo(false));
@@ -572,7 +569,7 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 		this.fetch_transactions();
 		this.fetch_balance_summary();
 		if (this.state.selected) {
-			this.fetch_suggestions();
+			this.load_selected_panels();
 		}
 	}
 
@@ -657,6 +654,11 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 		this.wrapper.find("#rt-allocated-total").text(this.money(data.allocated_total));
 		this.wrapper.find("#rt-unallocated-total").text(this.money(data.unallocated_total));
 		this.wrapper.find("#rt-open-count").text(data.unmatched_count || 0);
+		this.wrapper.find("#rt-advance-total").text(this.money(data.advance_pending_total || 0));
+		this.wrapper.find("#rt-advance-lines").text(
+			cint(data.advance_pending_lines) ? __("{0} line(s) · click to list", [cint(data.advance_pending_lines)]) : ""
+		);
+		this.wrapper.find("#rt-advance-card").toggleClass("has-advance", flt(data.advance_pending_total) > 0);
 	}
 
 	render_table() {
@@ -730,10 +732,21 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 				</td>
 				<td class="rt-reference-cell" title="${this.esc(row.reference_number || row.transaction_id || "-")}">${this.esc(row.reference_number || row.transaction_id || "-")}</td>
 				<td class="rt-amount-cell"><span class="rt-amount ${direction}">${this.money(row.amount)}</span></td>
-				<td class="rt-status-cell"><span class="rt-chip ${row.is_matched ? "rt-chip-green" : "rt-chip-amber"}">${status}</span></td>
+				<td class="rt-status-cell">
+					<span class="rt-chip ${row.is_matched ? "rt-chip-green" : "rt-chip-amber"}">${status}</span>
+					${this.advance_chip(row)}
+				</td>
 				<td class="rt-action-cell"><button class="btn btn-xs btn-default rt-row-action" type="button">${action}</button></td>
 			</tr>
 		`;
+	}
+
+	advance_chip(row) {
+		if (!(flt(row.advance_pending) > 0)) return "";
+		const parties = (row.advance_payments || []).map((adv) => `${adv.party_name || adv.party} (${adv.name})`).join(", ");
+		return `<span class="rt-chip rt-chip-blue rt-advance-chip" title="${this.esc(__("Advance not yet set against an invoice: {0}", [parties]))}">
+			${__("Advance {0}", [this.money(row.advance_pending)])}
+		</span>`;
 	}
 
 	on_transaction_click(event) {
@@ -746,7 +759,31 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 		this.highlight_selected_row();
 		this.render_context();
 		this.render_voucher_defaults();
-		this.fetch_suggestions();
+		this.load_selected_panels();
+	}
+
+	load_selected_panels() {
+		const row = this.state.selected;
+		if (!row) return;
+		const fully = !!row.is_matched;
+		const linked = fully || flt(row.allocated_amount) > 0;
+		const advance_only = fully && flt(row.advance_pending) > 0;
+		// A fully reconciled line has nothing left to match: show what it is matched with instead.
+		// If its payment still holds an advance, only the invoice panel stays, to settle new invoices from it.
+		this.wrapper.find(".rt-tabs").toggleClass("hidden", fully && !advance_only);
+		this.wrapper.find('.rt-tab[data-panel="voucher"]').toggleClass("hidden", advance_only);
+		this.wrapper.find("[data-panel-body]").addClass("hidden");
+		if (!fully) {
+			this.switch_panel(this.state.active_panel || "invoice");
+		} else if (advance_only) {
+			this.wrapper.find(".rt-tab").removeClass("active");
+			this.wrapper.find('.rt-tab[data-panel="invoice"]').addClass("active");
+			this.wrapper.find('[data-panel-body="invoice"]').removeClass("hidden");
+		}
+		this.wrapper.find("#rt-reconciled-panel").toggleClass("hidden", !linked);
+		if (linked) {
+			this.fetch_reconciled_entries();
+		}
 		this.fetch_invoices();
 	}
 
@@ -764,108 +801,31 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 		this.$context.html(`
 			<div class="rt-context-empty">
 				<div class="rt-title">${__("Select a transaction")}</div>
-				<p>${__("Choose a bank line to see suggested ERP matches, create vouchers, match invoices, and reconcile from one panel.")}</p>
+				<p>${__("Choose a bank line to match its invoices, create vouchers, and reconcile from one panel.")}</p>
 			</div>
 		`);
-		this.$suggestions.html(`<div class="rt-empty">${__("Suggestions appear after selecting a transaction.")}</div>`);
 		this.$invoices.html(`<div class="rt-empty">${__("Select a bank line: the customer or supplier in its narration is detected and their open invoices are listed oldest first.")}</div>`);
 	}
 
 	render_context() {
 		const row = this.state.selected;
-		const actions = row.detected_actions || [];
-		const action_badges = actions.map((action) => `
-			<button class="rt-action-suggestion ${this.action_class(action.action)}" data-action="${this.esc(action.action)}" type="button">
-				${this.esc(action.label || action.action)}
-				<span>${cint(action.score)}%</span>
-			</button>
-		`).join("");
 		this.$context.html(`
 			<div class="rt-context-top">
 				<div>
 					<div class="rt-kicker">${row.direction === "Receive" ? __("Money In") : __("Money Out")}</div>
 					<div class="rt-context-amount">${this.money(row.amount)}</div>
 				</div>
-				<span class="rt-chip ${row.is_matched ? "rt-chip-green" : "rt-chip-amber"}">${row.is_matched ? __("Reconciled") : __("Open")}</span>
+				<div class="rt-context-chips">
+					<span class="rt-chip ${row.is_matched ? "rt-chip-green" : "rt-chip-amber"}">${row.is_matched ? __("Reconciled") : __("Open")}</span>
+					${this.advance_chip(row)}
+				</div>
 			</div>
 			<div class="rt-context-detail">
 				<div><span>${__("Date")}</span><strong>${this.esc(row.date || "")}</strong></div>
 				<div><span>${__("Reference")}</span><strong>${this.esc(row.reference_number || row.transaction_id || "-")}</strong></div>
 			</div>
-			${action_badges ? `<div class="rt-action-suggestions">${action_badges}</div>` : ""}
 			<p title="${this.esc(row.description || "")}">${this.esc(row.description || __("No narration"))}</p>
 		`);
-	}
-
-	fetch_suggestions() {
-		if (!this.state.selected) return;
-		this.$suggestions.html(this.skeleton_rows(5));
-		frappe.call({
-			method: "recon_tool.api.bank_recon.get_reconciliation_suggestions",
-			args: {
-				bank_transaction: this.state.selected.name,
-				search: this.$suggestion_search.val(),
-				page_length: 60
-			},
-			callback: (r) => {
-				this.state.suggestions = r.message?.suggestions || [];
-				this.render_suggestions(this.state.suggestions, this.$suggestions);
-			}
-		});
-	}
-
-	render_suggestions(rows, $target) {
-		if (!rows.length) {
-			$target.html(`<div class="rt-empty">${__("No matches found. Try search or create a voucher.")}</div>`);
-			this.update_difference();
-			return;
-		}
-		const groups = ["Payment Entry", "Sales Invoice", "Purchase Invoice", "Journal Entry", "Expense Claim"];
-		const html = groups.map((doctype) => {
-			const group_rows = rows.filter((row) => row.doctype === doctype);
-			if (!group_rows.length) return "";
-			return `
-				<div class="rt-suggestion-group">
-					<div class="rt-group-head"><strong>${__(doctype)}</strong><span>${group_rows.length}</span></div>
-					${group_rows.map((row) => this.suggestion_row(row)).join("")}
-				</div>
-			`;
-		}).join("");
-		$target.html(html);
-		this.update_difference();
-	}
-
-	suggestion_row(row) {
-		const key = `${row.doctype}|${row.name}`;
-		const checked = this.state.selected_suggestions.has(key) ? "checked" : "";
-		const confidence = cint(row.score) >= 86 ? "high" : cint(row.score) >= 65 ? "medium" : "low";
-		return `
-			<label class="rt-suggestion">
-				<input type="checkbox" class="rt-suggestion-check" data-key="${this.esc(key)}" ${checked}>
-				<div class="rt-suggestion-main">
-					<strong>${this.esc(row.name)}</strong>
-					<span>${this.esc(row.party_name || row.party || row.reference || row.remarks || "")}</span>
-					<small>${this.esc(row.comment || "")}</small>
-				</div>
-				<div class="rt-suggestion-side">
-					<strong>${this.money(row.amount)}</strong>
-					<span class="rt-score ${confidence}">${cint(row.score)}%</span>
-				</div>
-				<div class="rt-suggestion-action">
-					<span class="rt-type-badge">${this.esc(row.doctype || "")}</span>
-				</div>
-			</label>
-		`;
-	}
-
-	on_suggestion_check(event) {
-		const key = $(event.currentTarget).data("key");
-		if ($(event.currentTarget).is(":checked")) {
-			this.state.selected_suggestions.add(key);
-		} else {
-			this.state.selected_suggestions.delete(key);
-		}
-		this.update_difference();
 	}
 
 	apply_action_suggestion(action) {
@@ -897,47 +857,6 @@ recon_tool.BankReconWorkspace = class BankReconWorkspace {
 		if (action === "Contra Entry") return "contra";
 		if (action === "Customer Receipt") return "receipt";
 		return "payment";
-	}
-
-	update_difference() {
-		const txn_amount = flt(this.state.selected?.amount || 0);
-		let selected_total = 0;
-		this.state.selected_suggestions.forEach((key) => {
-			const [doctype, name] = key.split("|");
-			const row = this.state.suggestions.find((item) => item.doctype === doctype && item.name === name);
-			if (row) selected_total += Math.abs(flt(row.amount));
-		});
-		this.$diff.text(this.money(Math.abs(txn_amount - selected_total)));
-	}
-
-	reconcile_selected() {
-		if (!this.state.selected) {
-			frappe.show_alert({ message: __("Select a transaction first."), indicator: "orange" });
-			return;
-		}
-		const vouchers = Array.from(this.state.selected_suggestions).map((key) => {
-			const [doctype, name] = key.split("|");
-			return { doctype, name };
-		});
-		if (!vouchers.length) {
-			frappe.show_alert({ message: __("Select one or more ERP entries."), indicator: "orange" });
-			return;
-		}
-		frappe.call({
-			method: "recon_tool.api.bank_recon.reconcile_transaction",
-			args: {
-				bank_transaction: this.state.selected.name,
-				vouchers: JSON.stringify(vouchers)
-			},
-			freeze: true,
-			freeze_message: __("Reconciling..."),
-			callback: () => {
-				frappe.show_alert({ message: __("Transaction reconciled."), indicator: "green" });
-				this.state.selected_suggestions.clear();
-				this.fetch_transactions();
-				this.reload_selected_transaction(this.state.selected?.name);
-			}
-		});
 	}
 
 	set_voucher_type(type) {
@@ -1492,7 +1411,12 @@ render_journal_account_control(row) {
 			freeze: true,
 			freeze_message: __("Creating voucher..."),
 			callback: (r) => {
-				frappe.show_alert({ message: __("{0} created and reconciled.", [r.message?.name || __("Voucher")]), indicator: "green" });
+				frappe.show_alert({
+					message: r.message?.used_existing_payment
+						? __("{0} was already booked for this payment; reconciled with it instead of creating a new one.", [r.message.name])
+						: __("{0} created and reconciled.", [r.message?.name || __("Voucher")]),
+					indicator: "green"
+				}, 8);
 				this.fetch_transactions();
 				this.reload_selected_transaction(this.state.selected?.name);
 			}
@@ -1550,7 +1474,7 @@ render_journal_account_control(row) {
 			callback: (r) => {
 				frappe.show_alert({ message: __("Internal Transfer {0} created and reconciled.", [r.message?.name]), indicator: "green" });
 				this.fetch_transactions();
-				this.switch_panel("suggestions");
+				this.switch_panel("invoice");
 			}
 		});
 	}
@@ -1582,7 +1506,7 @@ render_journal_account_control(row) {
 			callback: (r) => {
 				frappe.show_alert({ message: __("Contra Entry {0} created and reconciled.", [r.message?.name]), indicator: "green" });
 				this.fetch_transactions();
-				this.switch_panel("suggestions");
+				this.switch_panel("invoice");
 			}
 		});
 	}
@@ -1601,14 +1525,15 @@ render_journal_account_control(row) {
 		this.$inv_detected.empty();
 		this.update_invoice_totals();
 		this.render_invoice_hint();
-		if (txn.is_matched) {
+		const advance_mode = txn.is_matched && flt(txn.advance_pending) > 0;
+		if (txn.is_matched && !advance_mode) {
 			this.$invoices.html(`<div class="rt-empty">${__("This bank line is already reconciled.")}</div>`);
 			return;
 		}
 		this.$invoices.html(this.skeleton_rows(4));
 		frappe.call({
-			method: "recon_tool.api.bank_recon.get_invoice_matches",
-			args: {
+			method: advance_mode ? "recon_tool.api.bank_recon.get_advance_matches" : "recon_tool.api.bank_recon.get_invoice_matches",
+			args: advance_mode ? { bank_transaction: txn.name } : {
 				bank_transaction: txn.name,
 				party_type: opts.party_type || null,
 				party: opts.party || null
@@ -1622,8 +1547,10 @@ render_journal_account_control(row) {
 					row.allocation = flt(row.fifo_allocation);
 				});
 				this.state.invoice_match = data;
-				this.$inv_party_type.val(data.party_type || "Customer");
+				const locked = data.mode === "advance";
+				this.$inv_party_type.val(data.party_type || "Customer").prop("disabled", locked);
 				this.render_invoice_party_control(data.party_type, data.party);
+				this.inv_party_control?.$input?.prop("disabled", locked);
 				this.render_detected_parties();
 				this.render_invoice_matches();
 				this.render_invoice_hint();
@@ -1686,6 +1613,11 @@ render_journal_account_control(row) {
 		if (cint(data.excluded_currency_count)) {
 			notes.push(`<div class="rt-inv-note">${__("{0} invoice(s) in another currency are hidden.", [cint(data.excluded_currency_count)])}</div>`);
 		}
+		notes.push(...this.advance_notes(data));
+		if (data.mode === "advance") {
+			this.$inv_detected.html(notes.join(""));
+			return;
+		}
 		if (!detected.length) {
 			this.$inv_detected.html(`
 				<div class="rt-inv-note">${__("No {0} name found in the narration. Pick the party above.", [__(data.party_type || "party")])}</div>
@@ -1711,6 +1643,39 @@ render_journal_account_control(row) {
 		`);
 	}
 
+	advance_notes(data) {
+		const notes = [];
+		const existing = data.existing_payment;
+		if (data.mode === "advance") {
+			notes.push(`<div class="rt-inv-note info">${__("This line is reconciled with {0}, which still has {1} advance for {2}. Allocate it to new invoices below; the bank line stays reconciled.", [
+				this.doc_link("Payment Entry", data.payment_entry),
+				`<b>${this.money(data.amount)}</b>`,
+				`<b>${this.esc(data.party_name || data.party)}</b>`
+			])}</div>`);
+		} else if (existing) {
+			notes.push(`<div class="rt-inv-note info">${__("{0} ({1}, {2} unallocated) was already booked for this payment. It will be used and reconciled with this line; no new Payment Entry is created.", [
+				this.doc_link("Payment Entry", existing.name),
+				this.money(existing.bank_amount),
+				`<b>${this.money(existing.unallocated_amount)}</b>`
+			])}</div>`);
+		}
+		const others = data.party_advances || [];
+		if (others.length) {
+			const total = others.reduce((sum, row) => sum + flt(row.unallocated_amount), 0);
+			const list = others.map((row) => `${this.doc_link("Payment Entry", row.name)} ${this.money(row.unallocated_amount)}${row.bank_transaction ? ` (${this.esc(row.bank_transaction)})` : ""}`).join(", ");
+			notes.push(`<div class="rt-inv-note">${__("{0} also has {1} in other advances: {2}", [
+				this.esc(data.party_name || data.party), this.money(total), list
+			])}</div>`);
+		}
+		return notes;
+	}
+
+	invoice_pool() {
+		// Money the ticked invoices can be paid from: an already-booked payment only has its unallocated part.
+		const data = this.state.invoice_match || {};
+		return flt(data.existing_payment ? data.existing_payment.unallocated_amount : data.amount, 2);
+	}
+
 	render_invoice_matches() {
 		const data = this.state.invoice_match;
 		if (!data) return;
@@ -1721,10 +1686,15 @@ render_journal_account_control(row) {
 			return;
 		}
 		if (!invoices.length) {
-			this.$invoices.html(`<div class="rt-empty">${__("{0} has no open {1}. Use Create Voucher to book an advance.", [
-				this.esc(data.party_name || data.party),
-				__(data.invoice_doctype)
-			])}</div>`);
+			const hint = data.mode === "advance"
+				? __("{0} has no open {1} yet. Create the invoice; with Allocate Advances Automatically ticked it is paid from this advance on submit, or come back here to allocate it.", [
+					this.esc(data.party_name || data.party), __(data.invoice_doctype)])
+				: data.existing_payment
+					? __("{0} has no open {1}. Reconcile to link this line with the existing payment; it stays as an advance.", [
+						this.esc(data.party_name || data.party), __(data.invoice_doctype)])
+					: __("{0} has no open {1}. Use Create Voucher to book an advance.", [
+						this.esc(data.party_name || data.party), __(data.invoice_doctype)]);
+			this.$invoices.html(`<div class="rt-empty">${hint}</div>`);
 			this.update_invoice_totals();
 			return;
 		}
@@ -1790,7 +1760,7 @@ render_journal_account_control(row) {
 	}
 
 	invoice_status_class(status) {
-		if (status === "Paid") return "rt-chip-green";
+		if (["Paid", "Reconciled", "Submitted"].includes(status)) return "rt-chip-green";
 		if (String(status).startsWith("Partly Paid")) return "rt-chip-blue";
 		return "rt-chip-amber";
 	}
@@ -1805,7 +1775,7 @@ render_journal_account_control(row) {
 			const used = this.selected_invoice_allocations()
 				.filter((item) => item.row !== row)
 				.reduce((sum, item) => sum + item.allocated_amount, 0);
-			row.allocation = flt(Math.min(flt(row.outstanding_amount), Math.max(flt(data.amount) - used, 0)), 2);
+			row.allocation = flt(Math.min(flt(row.outstanding_amount), Math.max(this.invoice_pool() - used, 0)), 2);
 		} else {
 			row.allocation = 0;
 		}
@@ -1815,7 +1785,7 @@ render_journal_account_control(row) {
 	apply_invoice_fifo(keep_selection = false) {
 		const data = this.state.invoice_match;
 		if (!data) return;
-		let remaining = flt(data.amount, 2);
+		let remaining = this.invoice_pool();
 		(data.invoices || []).forEach((row) => {
 			if (!keep_selection) row.checked = true;
 			if (!row.checked) {
@@ -1852,15 +1822,19 @@ render_journal_account_control(row) {
 	}
 
 	update_invoice_totals() {
-		const bank = flt(this.state.invoice_match?.amount || 0);
+		const data = this.state.invoice_match;
+		const bank = flt(data?.amount || 0);
 		const allocated = this.selected_invoice_allocations().reduce((sum, item) => sum + item.allocated_amount, 0);
-		const advance = flt(bank - allocated, 2);
+		const advance = flt(this.invoice_pool() - allocated, 2);
 		this.wrapper.find("#rt-inv-bank").text(this.money(bank));
 		this.wrapper.find("#rt-inv-allocated").text(this.money(allocated));
 		this.wrapper.find("#rt-inv-advance")
 			.text(this.money(advance))
 			.toggleClass("rt-difference-alert", advance < 0);
-		this.wrapper.find("#rt-inv-reconcile").prop("disabled", !allocated || advance < 0 || !!this.state.invoice_match?.is_reverse_direction);
+		const link_only = !!data?.existing_payment;
+		this.wrapper.find("#rt-inv-reconcile")
+			.text(data?.mode === "advance" ? __("Allocate Advance") : __("Reconcile & Update Invoices"))
+			.prop("disabled", (!allocated && !link_only) || advance < 0 || !!data?.is_reverse_direction);
 	}
 
 	render_invoice_hint() {
@@ -1889,7 +1863,9 @@ render_journal_account_control(row) {
 			return;
 		}
 		const allocations = this.selected_invoice_allocations();
-		if (!allocations.length) {
+		const existing = data.existing_payment;
+		const advance_mode = data.mode === "advance";
+		if (!allocations.length && !existing) {
 			frappe.show_alert({ message: __("Tick at least one invoice with an amount."), indicator: "orange" });
 			return;
 		}
@@ -1899,38 +1875,54 @@ render_journal_account_control(row) {
 			return;
 		}
 		const allocated = allocations.reduce((sum, item) => sum + item.allocated_amount, 0);
-		const advance = flt(flt(data.amount) - allocated, 2);
+		const advance = flt(this.invoice_pool() - allocated, 2);
 		if (advance < 0) {
-			frappe.show_alert({ message: __("Allocated total is more than the bank amount."), indicator: "orange" });
+			frappe.show_alert({ message: __("Allocated total is more than the amount available."), indicator: "orange" });
 			return;
 		}
 		const lines = allocations.map((item) =>
 			`<li>${this.esc(item.name)}: ${this.money(item.allocated_amount)} &rarr; <b>${__(this.invoice_status_after(item.row))}</b></li>`
 		).join("");
+		const party = `<b>${this.esc(data.party_name || data.party)}</b>`;
+		const intro = advance_mode
+			? __("The advance on {0} will be allocated to these invoices. The bank line stays reconciled.", [this.esc(data.payment_entry)])
+			: existing
+				? __("The existing Payment Entry {0} for {1} will be used and reconciled with this bank line. No new payment is created.", [this.esc(existing.name), party])
+				: __("A Payment Entry of {0} for {1} will be created and reconciled with this bank line.", [this.money(data.amount), party]);
+		const allocation_rows = JSON.stringify(allocations.map(({ name, allocated_amount }) => ({ name, allocated_amount })));
 		const message = `
-			<p>${__("A Payment Entry of {0} for {1} will be created and reconciled with this bank line.", [
-				this.money(data.amount), `<b>${this.esc(data.party_name || data.party)}</b>`
-			])}</p>
-			<ul>${lines}</ul>
-			${advance > 0 ? `<p>${__("{0} stays as an unallocated advance for this party.", [this.money(advance)])}</p>` : ""}
+			<p>${intro}</p>
+			${lines ? `<ul>${lines}</ul>` : ""}
+			${advance > 0 ? `<p>${__("{0} stays as an unallocated advance for this party. It shows as Advance Pending on this bank line.", [this.money(advance)])}</p>` : ""}
 		`;
 		frappe.confirm(message, () => {
 			frappe.call({
-				method: "recon_tool.api.bank_recon.reconcile_with_invoices",
-				args: {
+				method: advance_mode ? "recon_tool.api.bank_recon.allocate_advance" : "recon_tool.api.bank_recon.reconcile_with_invoices",
+				args: advance_mode ? {
+					bank_transaction: txn.name,
+					payment_entry: data.payment_entry,
+					allocations: allocation_rows
+				} : {
 					bank_transaction: txn.name,
 					party_type: data.party_type,
 					party: data.party,
-					allocations: JSON.stringify(allocations.map(({ name, allocated_amount }) => ({ name, allocated_amount }))),
-					mode_of_payment: null
+					allocations: allocation_rows,
+					mode_of_payment: null,
+					payment_entry: existing?.name || null
 				},
 				freeze: true,
-				freeze_message: __("Creating payment and reconciling..."),
+				freeze_message: advance_mode ? __("Allocating advance...") : __("Reconciling..."),
 				callback: (r) => {
 					const result = r.message || {};
 					const statuses = (result.invoices || []).map((inv) => `${inv.name}: ${__(inv.status)}`).join(", ");
+					const done = advance_mode
+						? __("Advance from {0} allocated.", [result.payment_entry])
+						: result.used_existing_payment
+							? __("{0} reconciled.", [result.payment_entry])
+							: __("{0} created and reconciled.", [result.payment_entry]);
+					const left = flt(result.unallocated_advance) > 0 ? __("{0} advance still pending.", [this.money(result.unallocated_advance)]) : "";
 					frappe.show_alert({
-						message: __("{0} created and reconciled. {1}", [result.payment_entry, statuses]),
+						message: [done, statuses, left].filter(Boolean).join(" "),
 						indicator: "green"
 					}, 8);
 					this.state.invoice_match = null;
@@ -1944,16 +1936,160 @@ render_journal_account_control(row) {
 	reload_selected_transaction(name) {
 		if (!name) return;
 		// fetch_transactions() replaces the list; keep the panel in sync with the fresh row.
-		frappe.db.get_value("Bank Transaction", name, ["unallocated_amount", "allocated_amount"]).then((r) => {
-			const values = r.message || {};
+		frappe.xcall("recon_tool.api.bank_recon.get_transaction_state", { bank_transaction: name }).then((values) => {
 			if (this.state.selected?.name !== name) return;
-			this.state.selected.unallocated_amount = values.unallocated_amount;
-			this.state.selected.allocated_amount = values.allocated_amount;
-			this.state.selected.is_matched = flt(values.unallocated_amount) <= 0;
+			Object.assign(this.state.selected, values || {});
 			this.render_context();
-			this.fetch_invoices();
-			this.fetch_suggestions();
+			this.load_selected_panels();
 		});
+	}
+
+	// ---- Reconciled With (vouchers already linked to the bank line) ----
+
+	fetch_reconciled_entries() {
+		const txn = this.state.selected;
+		if (!txn) return;
+		const request = (this.state.reconciled_request = (this.state.reconciled_request || 0) + 1);
+		const $body = this.wrapper.find("#rt-reconciled");
+		this.wrapper.find("#rt-reconciled-subtitle").text("");
+		$body.html(this.skeleton_rows(2));
+		frappe.call({
+			method: "recon_tool.api.bank_recon.get_reconciled_entries",
+			args: { bank_transaction: txn.name },
+			callback: (r) => {
+				if (request !== this.state.reconciled_request || this.state.selected?.name !== txn.name) return;
+				const data = r.message || {};
+				const entries = data.entries || [];
+				this.wrapper.find("#rt-reconciled-subtitle").text(
+					flt(data.unallocated_amount) > 0
+						? __("{0} of {1} matched, {2} still open", [this.money(data.allocated_amount), this.money(data.amount), this.money(data.unallocated_amount)])
+						: entries.length === 1
+							? __("{0} matched with 1 voucher", [this.money(data.allocated_amount)])
+							: __("{0} matched with {1} vouchers", [this.money(data.allocated_amount), entries.length])
+				);
+				$body.html(entries.length
+					? entries.map((entry) => this.reconciled_entry_card(entry)).join("")
+					: `<div class="rt-empty">${__("No linked vouchers found.")}</div>`);
+			},
+			error: () => {
+				if (request !== this.state.reconciled_request) return;
+				$body.html(`<div class="rt-empty">${__("Could not load reconciled entries.")}</div>`);
+			}
+		});
+	}
+
+	doc_link(doctype, name) {
+		if (!doctype || !name) return this.esc(name || "");
+		return `<a href="/app/${frappe.router.slug(doctype)}/${encodeURIComponent(name)}" target="_blank" rel="noopener">${this.esc(name)}</a>`;
+	}
+
+	date_text(value) {
+		return value ? this.esc(frappe.datetime.str_to_user(String(value))) : "";
+	}
+
+	reconciled_entry_card(entry) {
+		const kind = [__(entry.doctype), entry.payment_type || entry.voucher_type ? __(entry.payment_type || entry.voucher_type) : ""]
+			.filter(Boolean)
+			.filter((value, index, list) => list.indexOf(value) === index)
+			.join(" · ");
+		const status = entry.status && !entry.missing && entry.permitted
+			? `<span class="rt-chip ${this.invoice_status_class(entry.status)}">${this.esc(__(entry.status))}</span>`
+			: "";
+		const head = `
+			<div class="rt-rec-head">
+				<div class="rt-rec-title">
+					<div class="rt-rec-kind">${this.esc(kind)}</div>
+					<div class="rt-rec-name">${this.doc_link(entry.doctype, entry.name)}${status}</div>
+				</div>
+				<div class="rt-rec-amount">
+					<strong>${this.money(entry.allocated_amount)}</strong>
+					<small>${__("matched")}</small>
+				</div>
+			</div>`;
+		if (entry.missing) {
+			return `<div class="rt-rec-card">${head}<div class="rt-inv-note warn">${__("This voucher no longer exists.")}</div></div>`;
+		}
+		if (!entry.permitted) {
+			return `<div class="rt-rec-card">${head}<div class="rt-inv-note">${__("You do not have permission to view this voucher.")}</div></div>`;
+		}
+		const flow = entry.paid_from && entry.paid_to
+			? `${this.esc(entry.paid_from)} <span class="rt-rec-arrow">&rarr;</span> ${this.esc(entry.paid_to)}`
+			: "";
+		const facts = [
+			[__("Date"), this.date_text(entry.posting_date)],
+			[__("Party"), entry.party || entry.party_name
+				? `${this.esc(entry.party_name || entry.party)}${entry.party_type ? ` <small>${this.esc(__(entry.party_type))}</small>` : ""}`
+				: ""],
+			[__("Voucher Amount"), entry.amount ? this.money(entry.amount) : ""],
+			[__("Reference"), this.esc(entry.reference_no || "")],
+			[__("Mode"), this.esc(entry.mode_of_payment || "")],
+			[__("Clearance Date"), this.date_text(entry.clearance_date)],
+			[__("Outstanding"), entry.outstanding_amount != null && entry.doctype !== "Payment Entry" ? this.money(entry.outstanding_amount) : ""],
+			[__("From → To"), flow, "wide"]
+		].filter(([, value]) => value);
+		const facts_html = `<div class="rt-rec-facts">${facts.map(([label, value, wide]) =>
+			`<div class="${wide ? "rt-rec-fact-wide" : ""}"><span>${label}</span><strong>${value}</strong></div>`
+		).join("")}</div>`;
+
+		let detail = "";
+		if (entry.doctype === "Payment Entry") {
+			const refs = entry.references || [];
+			detail = refs.length ? `
+				<div class="rt-rec-subtitle">${__("Against")}</div>
+				<div class="rt-inv-table-wrap">
+					<table class="rt-inv-table">
+						<thead><tr>
+							<th>${__("Document")}</th>
+							<th class="rt-align-right">${__("Allocated")}</th>
+							<th class="rt-align-right">${__("Outstanding Now")}</th>
+							<th>${__("Status")}</th>
+						</tr></thead>
+						<tbody>${refs.map((ref) => `
+							<tr>
+								<td>${this.doc_link(ref.reference_doctype, ref.reference_name)}
+									<small>${this.esc(__(ref.reference_doctype))}${ref.posting_date ? ` · ${this.date_text(ref.posting_date)}` : ""}${ref.payment_term ? ` · ${this.esc(ref.payment_term)}` : ""}</small>
+								</td>
+								<td class="rt-align-right">${this.money(ref.allocated_amount)}</td>
+								<td class="rt-align-right">${ref.outstanding_amount != null ? this.money(ref.outstanding_amount) : "-"}
+									${ref.grand_total ? `<small>${__("of {0}", [this.money(ref.grand_total)])}</small>` : ""}</td>
+								<td>${ref.status ? `<span class="rt-chip ${this.invoice_status_class(ref.status)}">${this.esc(__(ref.status))}</span>` : ""}
+									${ref.status !== "Paid" && flt(ref.outstanding_amount) > 0 && flt(ref.grand_total) > flt(ref.outstanding_amount)
+										? `<small>${__("part paid")}</small>` : ""}</td>
+							</tr>`).join("")}
+						</tbody>
+					</table>
+				</div>` : `<div class="rt-inv-note">${__("Not allocated against any invoice (on-account payment).")}</div>`;
+			if (refs.length && flt(entry.unallocated_amount) > 0) {
+				detail += `<div class="rt-inv-note">${__("{0} unallocated (advance).", [this.money(entry.unallocated_amount)])}</div>`;
+			}
+		} else if (entry.doctype === "Journal Entry") {
+			const rows = entry.accounts || [];
+			detail = `
+				<div class="rt-rec-subtitle">${__("Accounting Entries")}</div>
+				<div class="rt-inv-table-wrap">
+					<table class="rt-inv-table">
+						<thead><tr>
+							<th>${__("Account")}</th>
+							<th class="rt-align-right">${__("Debit")}</th>
+							<th class="rt-align-right">${__("Credit")}</th>
+						</tr></thead>
+						<tbody>${rows.map((row) => `
+							<tr>
+								<td>${this.esc(row.account)}
+									${row.party ? `<small>${this.esc(__(row.party_type || ""))}: ${this.esc(row.party)}</small>` : ""}
+									${row.reference_name ? `<small>${__("Against")} ${this.doc_link(row.reference_type, row.reference_name)}</small>` : ""}
+								</td>
+								<td class="rt-align-right">${flt(row.debit) ? this.money(row.debit) : ""}</td>
+								<td class="rt-align-right">${flt(row.credit) ? this.money(row.credit) : ""}</td>
+							</tr>`).join("")}
+						</tbody>
+					</table>
+				</div>`;
+		}
+		const remarks = entry.remarks
+			? `<details class="rt-rec-remarks"><summary>${__("Remarks")}</summary><div>${this.esc(entry.remarks)}</div></details>`
+			: "";
+		return `<div class="rt-rec-card">${head}${facts_html}${detail}${remarks}</div>`;
 	}
 
 	auto_reconcile(only_selected) {
@@ -2044,14 +2180,11 @@ render_journal_account_control(row) {
 		} else if (event.key === "ArrowUp") {
 			event.preventDefault();
 			this.move_selection(-1);
-		} else if (event.key.toLowerCase() === "r") {
-			event.preventDefault();
-			this.reconcile_selected();
 		} else if (event.key.toLowerCase() === "a") {
 			event.preventDefault();
 			this.auto_reconcile(false);
-		} else if (event.key >= "1" && event.key <= "3") {
-			const panels = ["suggestions", "voucher", "invoice"];
+		} else if (event.key >= "1" && event.key <= "2" && !this.state.selected?.is_matched) {
+			const panels = ["invoice", "voucher"];
 			this.switch_panel(panels[cint(event.key) - 1]);
 		}
 	}
@@ -2065,8 +2198,7 @@ render_journal_account_control(row) {
 		this.render_table();
 		this.render_context();
 		this.render_voucher_defaults();
-		this.fetch_suggestions();
-		this.fetch_invoices();
+		this.load_selected_panels();
 	}
 
 	highlight_selected_row() {
